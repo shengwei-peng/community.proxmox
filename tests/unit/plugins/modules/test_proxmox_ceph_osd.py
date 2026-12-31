@@ -583,3 +583,269 @@ class TestProxmoxCephOsd(ModuleTestCase):
 
         assert result["changed"] is True
         assert result["msg"] == "Osd 1 deleted."
+    def test_add_osd_by_id_link(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["changed"] is True
+        assert result["msg"] == "Osd added."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_called_once_with(
+            node="srv-proxmox-01",
+            dev="/dev/sdb",
+            encrypted=0,
+        )
+
+    def test_add_osd_by_id_link_check_mode(self):
+        args = build_common_arg("srv-proxmox-01", "present", True)
+        args["dev"] = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["changed"] is True
+        assert result["msg"] == "Osd would be added."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_by_id_link_already_osd(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi2"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["changed"] is False
+        assert result["msg"] == "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi2 is already an osd."
+
+    def test_add_osd_by_id_link_already_used(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert (
+            result["msg"]
+            == "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0 is already in use by the node srv-proxmox-01."
+        )
+
+    def test_add_osd_by_wwn_and_stable_db_wal_dev(self):
+        disks = [
+            {
+                "devpath": "/dev/sdb",
+                "by_id_link": "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4",
+                "wwn": "0x5000c500a1b2c3d4",
+                "osdid": -1,
+            },
+            {
+                "devpath": "/dev/nvme0n1",
+                "by_id_link": "/dev/disk/by-id/nvme-INTEL_SSD_1",
+                "wwn": "eui.0123456789abcdef",
+                "used": "LVM",
+                "osdid": -1,
+            },
+            {
+                "devpath": "/dev/nvme1n1",
+                "by_id_link": "/dev/disk/by-id/nvme-INTEL_SSD_2",
+                "wwn": "eui.fedcba9876543210",
+                "osdid": -1,
+            },
+        ]
+        self.connect_mock.return_value.nodes.return_value.disks.list.get.return_value = disks
+
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "0x5000c500a1b2c3d4"
+        args["db_dev"] = "/dev/disk/by-id/nvme-INTEL_SSD_1"
+        args["wal_dev"] = "eui.fedcba9876543210"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["changed"] is True
+        assert result["msg"] == "Osd added."
+        self.connect_mock.return_value.nodes.return_value.disks.list.get.assert_called_once()
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_called_once_with(
+            node="srv-proxmox-01",
+            dev="/dev/sdb",
+            encrypted=0,
+            db_dev="/dev/nvme0n1",
+            wal_dev="/dev/nvme1n1",
+        )
+
+    def test_add_osd_rejects_unknown_wwn(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "unknown"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert result["msg"] == "unknown does not exist on the node srv-proxmox-01."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_ambiguous_identifier(self):
+        disks = [
+            {"devpath": "/dev/sdb", "wwn": "0x5000c500deadbeef", "osdid": -1},
+            {"devpath": "/dev/sdc", "wwn": "0x5000c500deadbeef", "osdid": -1},
+        ]
+        self.connect_mock.return_value.nodes.return_value.disks.list.get.return_value = disks
+
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "0x5000c500deadbeef"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert result["msg"] == "Multiple devices match 0x5000c500deadbeef on the node srv-proxmox-01."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_db_dev_not_exist(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/sdb"
+        args["db_dev"] = "/dev/disk/by-id/nonexistent"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert result["msg"] == "/dev/disk/by-id/nonexistent does not exist on the node srv-proxmox-01."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_rejects_invalid_wwn_variants(self):
+        for bad_wwn in ("UNKNOWN", " unknown ", "   "):
+            with self.subTest(bad_wwn=bad_wwn):
+                disks = [
+                    {
+                        "devpath": "/dev/sdb",
+                        "by_id_link": "/dev/disk/by-id/scsi-test",
+                        "wwn": bad_wwn,
+                        "osdid": -1,
+                    }
+                ]
+                self.connect_mock.return_value.nodes.return_value.disks.list.get.return_value = disks
+                self.connect_mock.return_value.nodes.return_value.ceph.osd.create.reset_mock()
+
+                args = build_common_arg("srv-proxmox-01", "present", False)
+                args["dev"] = bad_wwn
+                with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+                    proxmox_ceph_osd.main()
+
+                result = exc_info.value.args[0]
+
+                assert result["failed"] is True
+                assert result["msg"] == f"{bad_wwn} does not exist on the node srv-proxmox-01."
+                self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_empty_dev(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = ""
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert result["msg"] == " does not exist on the node srv-proxmox-01."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_matched_disk_missing_devpath(self):
+        disks = [
+            {
+                "devpath": "",
+                "by_id_link": "/dev/disk/by-id/scsi-no-devpath",
+                "wwn": "0x5000c50011223344",
+                "osdid": -1,
+            }
+        ]
+        self.connect_mock.return_value.nodes.return_value.disks.list.get.return_value = disks
+
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/disk/by-id/scsi-no-devpath"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert (
+            result["msg"]
+            == "/dev/disk/by-id/scsi-no-devpath does not have a valid device path on the node srv-proxmox-01."
+        )
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_add_osd_wal_dev_not_exist(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/sdb"
+        args["wal_dev"] = "/dev/disk/by-id/nonexistent-wal"
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            proxmox_ceph_osd.main()
+
+        result = exc_info.value.args[0]
+
+        assert result["failed"] is True
+        assert result["msg"] == "/dev/disk/by-id/nonexistent-wal does not exist on the node srv-proxmox-01."
+        self.connect_mock.return_value.nodes.return_value.ceph.osd.create.assert_not_called()
+
+    def test_check_dev_without_devs_arg_fetches_disks(self):
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+        with set_module_args(args):
+            module = proxmox_ceph_osd.create_proxmox_module(
+                proxmox_ceph_osd.module_args(), **proxmox_ceph_osd.module_options()
+            )
+            osd = proxmox_ceph_osd.ProxmoxCephOsdAnsible(module)
+            resolved = osd.check_dev("srv-proxmox-01", "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1")
+
+        assert resolved == "/dev/sdb"
+        self.connect_mock.return_value.nodes.return_value.disks.list.get.assert_called_once()
+
+    def test_add_osd_does_not_mutate_args(self):
+        disks = [
+            {
+                "devpath": "/dev/sdb",
+                "by_id_link": "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4",
+                "wwn": "0x5000c500a1b2c3d4",
+                "osdid": -1,
+            },
+            {
+                "devpath": "/dev/nvme0n1",
+                "by_id_link": "/dev/disk/by-id/nvme-INTEL_SSD_1",
+                "used": "LVM",
+                "osdid": -1,
+            },
+            {
+                "devpath": "/dev/nvme1n1",
+                "by_id_link": "/dev/disk/by-id/nvme-INTEL_SSD_2",
+                "osdid": -1,
+            },
+        ]
+        self.connect_mock.return_value.nodes.return_value.disks.list.get.return_value = disks
+
+        args = build_common_arg("srv-proxmox-01", "present", False)
+        args["dev"] = "0x5000c500a1b2c3d4"
+        caller_args = {
+            "db_dev": "/dev/disk/by-id/nvme-INTEL_SSD_1",
+            "wal_dev": "/dev/disk/by-id/nvme-INTEL_SSD_2",
+        }
+        original_caller_args = dict(caller_args)
+        with set_module_args(args), pytest.raises(SystemExit) as exc_info:
+            module = proxmox_ceph_osd.create_proxmox_module(
+                proxmox_ceph_osd.module_args(), **proxmox_ceph_osd.module_options()
+            )
+            osd = proxmox_ceph_osd.ProxmoxCephOsdAnsible(module)
+            osd.add_osd("srv-proxmox-01", "0x5000c500a1b2c3d4", 0, caller_args)
+
+        assert exc_info.value.args[0]["changed"] is True
+        assert caller_args == original_caller_args
