@@ -36,6 +36,7 @@ options:
     db_dev:
         description:
           - Block device name for block.db.
+          - Accepts a kernel device path (for example V(/dev/nvme0n1)), a C(/dev/disk/by-id/...) link, or a disk WWN identifier.
           - Used with O(state=present).
         required: false
         type: str
@@ -58,6 +59,7 @@ options:
     dev:
         description:
           - Block device name.
+          - Accepts a kernel device path (for example V(/dev/sdb)), a C(/dev/disk/by-id/...) link, or a disk WWN identifier.
           - Required when O(state=present).
         required: false
         type: str
@@ -92,6 +94,7 @@ options:
     wal_dev:
         description:
           - Block device name for block.wal.
+          - Accepts a kernel device path (for example V(/dev/nvme0n1)), a C(/dev/disk/by-id/...) link, or a disk WWN identifier.
           - Used with O(state=present).
         required: false
         type: str
@@ -118,6 +121,12 @@ EXAMPLES = r"""
   community.proxmox.proxmox_ceph_osd:
     node: proxmox-01
     dev: /dev/sdb
+    state: present
+
+- name: Add an osd using a stable by-id device link
+  community.proxmox.proxmox_ceph_osd:
+    node: proxmox-01
+    dev: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
     state: present
 
 - name: Delete an osd
@@ -220,11 +229,31 @@ class ProxmoxCephOsdAnsible(ProxmoxAnsible):
         if node not in [item["node"] for item in nodes]:
             self.module.fail_json(msg=f"Node {node} does not exist.")
 
-    def check_dev(self, node, dev):
-        devs = self.proxmox_api.nodes(node).disks.list.get()
-        if dev not in [dev_data["devpath"] for dev_data in devs]:
+    def _find_disk(self, devs, node, dev):
+        matches = []
+        if dev:
+            for dev_data in devs:
+                wwn = dev_data.get("wwn")
+                wwn_normalized = str(wwn).strip().lower() if wwn is not None else ""
+                has_valid_wwn = bool(wwn_normalized) and wwn_normalized != "unknown"
+                if (
+                    dev_data.get("devpath") == dev
+                    or (dev_data.get("by_id_link") and dev_data.get("by_id_link") == dev)
+                    or (has_valid_wwn and wwn == dev)
+                ):
+                    matches.append(dev_data)
+        if not matches:
             self.module.fail_json(msg=f"{dev} does not exist on the node {node}.")
-        dev_data = list(filter(lambda d: d["devpath"] == dev, devs))[0]
+        if len(matches) > 1:
+            self.module.fail_json(msg=f"Multiple devices match {dev} on the node {node}.")
+        if not matches[0].get("devpath"):
+            self.module.fail_json(msg=f"{dev} does not have a valid device path on the node {node}.")
+        return matches[0]
+
+    def check_dev(self, node, dev, devs=None):
+        if devs is None:
+            devs = self.proxmox_api.nodes(node).disks.list.get()
+        dev_data = self._find_disk(devs, node, dev)
         if "used" in dev_data:
             if int(dev_data["osdid"]) >= 0:
                 self.module.exit_json(
@@ -233,6 +262,7 @@ class ProxmoxCephOsdAnsible(ProxmoxAnsible):
                 )
             else:
                 self.module.fail_json(msg=f"{dev} is already in use by the node {node}.")
+        return dev_data["devpath"]
 
     def check_osd(self, node, osdid):
         try:
@@ -276,21 +306,24 @@ class ProxmoxCephOsdAnsible(ProxmoxAnsible):
 
     def add_osd(self, node, dev, encrypted, args):
         self.check_node(node)
-        self.check_dev(node, dev)
+        devs = self.proxmox_api.nodes(node).disks.list.get()
+        resolved_dev = self.check_dev(node, dev, devs=devs)
+        create_args = dict(args)
+        for opt_key in ("db_dev", "wal_dev"):
+            if opt_key in create_args:
+                create_args[opt_key] = self._find_disk(devs, node, create_args[opt_key])["devpath"]
         if not self.module.check_mode:
             self.proxmox_api.nodes(node).ceph.osd.create(
                 node=node,
-                dev=dev,
+                dev=resolved_dev,
                 encrypted=encrypted,
-                **args,
+                **create_args,
             )
             msg = "Osd added."
         else:
             msg = "Osd would be added."
-        self.module.exit_json(
-            changed=True,
-            msg=msg,
-        )
+
+        self.module.exit_json(changed=True, msg=msg)
 
     def in_osd(self, node, osdid):
         self.check_node(node)
