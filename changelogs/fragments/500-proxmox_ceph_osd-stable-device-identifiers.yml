@@ -1,0 +1,3 @@
+---
+minor_changes:
+  - proxmox_ceph_osd - allow stable device identifiers (``/dev/disk/by-id`` links and WWN) for ``dev``, ``db_dev``, and ``wal_dev`` by resolving them to the kernel device path via the node disk list (https://github.com/ansible-collections/community.proxmox/issues/500).
