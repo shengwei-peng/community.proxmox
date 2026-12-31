@@ -583,6 +583,7 @@ class TestProxmoxCephOsd(ModuleTestCase):
 
         assert result["changed"] is True
         assert result["msg"] == "Osd 1 deleted."
+        
     def test_add_osd_by_id_link(self):
         args = build_common_arg("srv-proxmox-01", "present", False)
         args["dev"] = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
